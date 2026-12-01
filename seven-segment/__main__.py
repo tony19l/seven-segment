@@ -8,15 +8,157 @@ from sys import stdout
 from os import path
 from re import compile
 from argparse import ArgumentParser
+from threading import Timer, Thread
+from time import monotonic, sleep
+from math import ceil
 
 from .display import *
 from .clock import Clock
+
+
+class CountdownTimer(Thread):
+    """Counts down from `seconds`, showing MM:SS with a blinking colon.
+    At 00:00 the LED blinks until the button is pressed."""
+
+    def __init__(self, seconds):
+        super().__init__()
+        self.got_interrupted = False
+        self.blink_on = True
+        self.led_on = True
+        self.finished = False
+        self.alarm_active = False
+        self.now = ""
+        self.deadline = monotonic() + seconds
+
+    def run(self):
+        self.update_time()
+        self.blink_colon()
+        self.monitor_button()
+        while not self.got_interrupted:
+            clock_displays(self.now)
+        clear_displays()
+        set_led(False)
+
+    # Recompute remaining time every 100 ms (monotonic clock, so no drift)
+    def update_time(self):
+        if not self.got_interrupted:
+            remaining = max(0, ceil(self.deadline - monotonic()))
+            self.now = f"{remaining // 60:02d}{remaining % 60:02d}"
+            if remaining == 0 and not self.finished:
+                self.finished = True
+                self.alarm_active = True
+                self.blink_led()
+            Timer(0.1, self.update_time).start()
+
+    # Event function to toggle the colon LED, blink period of 1 second
+    def blink_colon(self):
+        if not self.got_interrupted:
+            self.blink_on = not self.blink_on
+            set_colon(self.blink_on)
+            Timer(0.5, self.blink_colon).start()
+
+    # LED blinks (1 s period) from 00:00 until the button is pressed
+    def blink_led(self):
+        if not self.got_interrupted and self.alarm_active:
+            set_led(self.led_on)
+            self.led_on = not self.led_on
+            Timer(0.5, self.blink_led).start()
+
+    def monitor_button(self):
+        if not self.got_interrupted:
+            if self.alarm_active and get_button_pressed():
+                self.alarm_active = False
+                set_led(False)
+            Timer(0.1, self.monitor_button).start()
+
+    def stop(self):
+        self.got_interrupted = True
+        self.alarm_active = False
+        clear_displays()
+        set_led(False)
+
+
+class Stopwatch(Thread):
+    """States (advance on each button press-and-release):
+         IDLE    -> display 000.0, LED off
+         RUNNING -> counting up (100 ms resolution), LED blinking
+         STOPPED -> time frozen on display, LED solid on
+         STOPPED -> IDLE (reset)
+    """
+    IDLE, RUNNING, STOPPED = range(3)
+
+    def __init__(self):
+        super().__init__()
+        self.got_interrupted = False
+        self.state = Stopwatch.IDLE
+        self.led_on = True
+        self.start_time = 0.0
+        self.elapsed = 0.0
+        self.was_pressed = False
+        self.digits = "0000"                  # shown as 000.0
+        self.dp = [False, False, True, False]  # decimal point after 3rd digit
+
+    def run(self):
+        set_led(False)
+        self.update_time()
+        self.monitor_button()
+        while not self.got_interrupted:
+            activate_displays(self.digits, decimal_point=self.dp)
+        clear_displays()
+        set_led(False)
+
+    # Refresh the display digits every 100 ms
+    def update_time(self):
+        if not self.got_interrupted:
+            if self.state == Stopwatch.RUNNING:
+                self.elapsed = monotonic() - self.start_time
+            tenths = int(self.elapsed * 10) % 10000   # wraps after 999.9 s
+            self.digits = f"{tenths:04d}"
+            Timer(0.1, self.update_time).start()
+
+    # Poll the button; act on the *release* edge (pressed -> released)
+    def monitor_button(self):
+        if not self.got_interrupted:
+            pressed = get_button_pressed()
+            if self.was_pressed and not pressed:
+                self.advance_state()
+            self.was_pressed = pressed
+            Timer(0.02, self.monitor_button).start()
+
+    def advance_state(self):
+        if self.state == Stopwatch.IDLE:
+            self.start_time = monotonic()
+            self.elapsed = 0.0
+            self.state = Stopwatch.RUNNING
+            self.led_on = True
+            self.blink_led()
+        elif self.state == Stopwatch.RUNNING:
+            self.elapsed = monotonic() - self.start_time
+            self.state = Stopwatch.STOPPED
+            set_led(True)
+        else:
+            self.elapsed = 0.0
+            self.state = Stopwatch.IDLE
+            set_led(False)
+
+    # LED blinks (1 s period) only while RUNNING
+    def blink_led(self):
+        if not self.got_interrupted and self.state == Stopwatch.RUNNING:
+            set_led(self.led_on)
+            self.led_on = not self.led_on
+            Timer(0.5, self.blink_led).start()
+
+    def stop(self):
+        self.got_interrupted = True
+        clear_displays()
+        set_led(False)
 
 
 def main():
     clock = None
     channels_set = False
     clock_pattern = compile(r"([12]?)(\d):([0-5])(\d)")
+    timer_pattern = compile(r"(\d{1,2}):([0-5]\d)")
 
     try:
         parser = ArgumentParser(description='Seven-Segment Clock Display')
@@ -72,12 +214,30 @@ def main():
                 sleep(1.0)
 
         elif args.mode == 'stopwatch':
-            # ADD YOUR CODE HERE (then remove 'pass')
-            pass
+            print("Running 'stopwatch' mode ...")
+            clock = Stopwatch()
+            clock.start()
+            # Stay in 'stopwatch' mode until Ctrl+c
+            while True:
+                sleep(1.0)
 
         elif args.mode == 'timer':
-            # ADD YOUR CODE HERE (then remove 'pass')
-            pass
+            if args.timerstart is None:
+                raise ValueError("ERROR: 'timer' mode requires --timerstart MM:SS")
+            m = timer_pattern.fullmatch(args.timerstart.strip())
+            if m is None:
+                raise ValueError(
+                    f"ERROR: Invalid timer argument '{args.timerstart}'. Must be 'MM:SS' (seconds 00-59)")
+            seconds = int(m.group(1)) * 60 + int(m.group(2))
+            if seconds == 0:
+                raise ValueError("ERROR: Timer must be greater than 00:00")
+
+            print(f"Running 'timer' mode, counting down from {args.timerstart} ...")
+            clock = CountdownTimer(seconds)
+            clock.start()
+            # Stay in 'timer' mode until Ctrl+c
+            while True:
+                sleep(1.0)
 
         else:   # args.mode == 'freeform'
 
